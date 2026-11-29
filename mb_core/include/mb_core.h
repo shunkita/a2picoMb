@@ -160,6 +160,7 @@ static __always_inline bool mb_core_tick_phi0(void) {
     uint32_t mask = TIMER_T1_RUNNING;
     via6522_t *ptr = mb_vias;
 
+#if defined(__arm__) || defined(__thumb__)
     // Timer 1: Branchless Carry Accumulator
     __asm__ volatile(
         "movs   %[ev], #0\n\t"
@@ -203,6 +204,22 @@ static __always_inline bool mb_core_tick_phi0(void) {
         : [ev] "=&l"(ev2), [cnt] "=&l"(cnt), [ptr] "+l"(ptr)
         :
         : "cc", "memory");
+#else
+    // Portable equivalent of the ARM code above, for host builds (unit tests): subtract and keep
+    // the carry (1 = no borrow), VIA 0 in bit 1 and VIA 1 in bit 0, as ADCS accumulates them.
+    (void)tmp; (void)cnt;
+    ev1 = 0;
+    ev2 = 0;
+    for (int i = 0; i < 2; i++) {
+        uint32_t d = ptr[i].timer_running & mask;
+        uint32_t c1 = ptr[i].t1_counter;
+        ptr[i].t1_counter = (uint16_t)(c1 - d);
+        ev1 = (ev1 << 1) | (c1 >= d);
+        uint32_t c2 = ptr[i].t2_counter;
+        ptr[i].t2_counter = (uint16_t)(c2 - 1);
+        ev2 = (ev2 << 1) | (c2 >= 1);
+    }
+#endif
 
     bool irq_updated = false;
     if (__builtin_expect(ev1 != 0x03, 0)) {
