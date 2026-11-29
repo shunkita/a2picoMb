@@ -16,14 +16,32 @@
 
 volatile bool reset;
 
+#define ADDR_FIFO_EMPTY() (A2_PIO->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + SM_ADDR)))
+
+// The Apple II allows ~350 ns (70 cycles at 200 MHz) from the select edge to read data on the
+// bus. The phi0 tick runs between bus accesses: its fast part every cycle, the rest
+// (timer underflows, SSI-263 strobe, IRQ line) one small step at a time, and only while no access
+// is waiting, so a read never waits for a whole underflow. See tests/timing/read_latency.py.
+static __always_inline void tick_steps(void) {
+  int irq_level = -1;
+  while (mb_core_tick_step(&irq_level)) {
+  }
+  if (irq_level >= 0) {
+    a2pico_irq(irq_level);
+  }
+}
+
 static __always_inline uint32_t mb_getaddr(void) {
-  while (A2_PIO->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + SM_ADDR))) {
+  while (ADDR_FIFO_EMPTY()) {
     if (A2_PIO->irq & 1) {
       pio_interrupt_clear(A2_PIO, 0);
 
-      // Tick 2 VIAs for 1 MHz Phi0 clock tick
-      if (mb_core_tick_phi0()) {
-        a2pico_irq(mb_diag.irq_line_asserted);
+      // Tick 2 VIAs for 1 MHz Phi0 clock tick: the decrements now, the rest step by step
+      mb_core_tick_phi0_fast();
+    } else {
+      int irq_level = -1;
+      if (mb_core_tick_step(&irq_level) && irq_level >= 0) {
+        a2pico_irq(irq_level);
       }
     }
 
@@ -86,6 +104,7 @@ void __time_critical_func(board)(void) {
           if (read) {
             a2pico_putdata(ssi263_bus_read(offset));
           } else {
+            tick_steps();
             ssi263_bus_write(offset, (uint8_t)mb_getdata());
           }
           continue;
@@ -104,12 +123,14 @@ void __time_critical_func(board)(void) {
         a2pico_putdata(val);
 
         mb_core_bus_read_post(offset);
+        tick_steps();
         if (mb_core_update_irq()) {
           a2pico_irq(mb_diag.irq_line_asserted);
         }
       }
       // IOSEL Write
       else {
+        tick_steps();
         uint32_t data = mb_getdata();
         mb_core_bus_write(offset, data);
         if (mb_core_update_irq()) {

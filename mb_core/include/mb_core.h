@@ -150,9 +150,15 @@ static __always_inline bool mb_core_update_irq(void) {
 void mb_core_handle_t1_underflow(int via_idx, bool *irq_updated);
 void mb_core_handle_t2_underflow(int via_idx, bool *irq_updated);
 
-// Phi0 1 MHz clock tick handler for 2 VIAs (invoked on Core 1)
-// Returns true if IRQ line state changed (caller should update physical IRQ pin)
-static __always_inline bool mb_core_tick_phi0(void) {
+// Timer underflows noted by mb_core_tick_phi0_fast() and not yet handled (Core 1 only).
+// Bit 1: T1 VIA 0, bit 0: T1 VIA 1, bit 3: T2 VIA 0, bit 2: T2 VIA 1.
+extern uint32_t mb_tick_pending_uf;
+extern bool mb_tick_pending_irq;
+
+// Phi0 tick, fast part (invoked on Core 1 for every phi0 cycle): decrement both VIAs' timers and
+// note any underflow in mb_tick_pending_uf. The rest of the work is in mb_core_tick_step(), so a
+// bus access that arrives meanwhile never waits for more than one small step.
+static __always_inline void mb_core_tick_phi0_fast(void) {
     uint32_t ev1;
     uint32_t ev2;
     uint32_t tmp;
@@ -160,6 +166,7 @@ static __always_inline bool mb_core_tick_phi0(void) {
     uint32_t mask = TIMER_T1_RUNNING;
     via6522_t *ptr = mb_vias;
 
+#if defined(__arm__) || defined(__thumb__)
     // Timer 1: Branchless Carry Accumulator
     __asm__ volatile(
         "movs   %[ev], #0\n\t"
@@ -203,39 +210,110 @@ static __always_inline bool mb_core_tick_phi0(void) {
         : [ev] "=&l"(ev2), [cnt] "=&l"(cnt), [ptr] "+l"(ptr)
         :
         : "cc", "memory");
-
-    bool irq_updated = false;
-    if (__builtin_expect(ev1 != 0x03, 0)) {
-        uint32_t uf1 = (~ev1) & 0x03;
-        if (uf1 & 0x02) {
-            mb_core_handle_t1_underflow(0, &irq_updated);
-        }
-        if (uf1 & 0x01) {
-            mb_core_handle_t1_underflow(1, &irq_updated);
-        }
+#else
+    // Portable equivalent of the ARM code above, for host builds (unit tests): subtract and keep
+    // the carry (1 = no borrow), VIA 0 in bit 1 and VIA 1 in bit 0, as ADCS accumulates them.
+    (void)tmp; (void)cnt;
+    ev1 = 0;
+    ev2 = 0;
+    for (int i = 0; i < 2; i++) {
+        uint32_t d = ptr[i].timer_running & mask;
+        uint32_t c1 = ptr[i].t1_counter;
+        ptr[i].t1_counter = (uint16_t)(c1 - d);
+        ev1 = (ev1 << 1) | (c1 >= d);
+        uint32_t c2 = ptr[i].t2_counter;
+        ptr[i].t2_counter = (uint16_t)(c2 - 1);
+        ev2 = (ev2 << 1) | (c2 >= 1);
     }
-    if (__builtin_expect(ev2 != 0x03, 0)) {
-        uint32_t uf2 = (~ev2) & 0x03;
-        if (uf2 & 0x02) {
-            mb_core_handle_t2_underflow(0, &irq_updated);
-        }
-        if (uf2 & 0x01) {
-            mb_core_handle_t2_underflow(1, &irq_updated);
-        }
-    }
+#endif
 
+    // carry clear = borrow = underflow, kept in the order the code above accumulates it
+    mb_tick_pending_uf |= ~(ev1 | (ev2 << 2)) & 0x0F;
+}
+
+// Timer underflow handling, inlined into mb_core_tick_step() (same logic as
+// mb_core_handle_t1_underflow / _t2_underflow): no call overhead inside a step.
+static __always_inline void mb_core_t1_underflow_inline(int via_idx) {
+    via6522_t *via = &mb_vias[via_idx];
+    mb_diag.t1_underflow_count[via_idx]++;
+    if (via->acr & 0x40) {
+        via->ifr |= 0x40;
+        mb_tick_pending_irq = true;
+    } else if (!via->t1_underflowed) {
+        via->ifr |= 0x40;
+        via->t1_underflowed = true;
+        mb_tick_pending_irq = true;
+    }
+    via->t1_counter = via->t1_latch;
+}
+
+static __always_inline void mb_core_t2_underflow_inline(int via_idx) {
+    via6522_t *via = &mb_vias[via_idx];
+    if (via->t2_armed) {
+        via->ifr |= 0x20;
+        via->t2_armed = 0;
+        mb_tick_pending_irq = true;
+    }
+}
+
+// Phi0 tick, slow part: one step of the pending work, in this order: T1 VIA 0, T1 VIA 1,
+// T2 VIA 0, T2 VIA 1, the SSI-263A CA1 strobe, then the IRQ line. Returns false when there was
+// nothing to do. When the IRQ line state changes, sets *irq_level to the new level (0 or 1);
+// the caller drives the pin. *irq_level is left alone otherwise.
+static __always_inline bool mb_core_tick_step(int *irq_level) {
+    uint32_t uf = mb_tick_pending_uf;
+    if (__builtin_expect(uf != 0, 0)) {
+        if (uf & 0x02) {
+            mb_tick_pending_uf = uf & ~0x02;
+            mb_core_t1_underflow_inline(0);
+        } else if (uf & 0x01) {
+            mb_tick_pending_uf = uf & ~0x01;
+            mb_core_t1_underflow_inline(1);
+        } else if (uf & 0x08) {
+            mb_tick_pending_uf = uf & ~0x08;
+            mb_core_t2_underflow_inline(0);
+        } else {
+            mb_tick_pending_uf = uf & ~0x04;
+            mb_core_t2_underflow_inline(1);
+        }
+        return true;
+    }
     // SSI-263A phoneme strobe published by Core 0 (A/!R wired to VIA #1 CA1).
     // IFR is only ever modified here on Core 1, so no read-modify-write race.
     if (__builtin_expect(mb_ssi263.ca1_word != mb_ssi263_ca1_seen, 0)) {
         if (mb_core_ssi263_sync_ca1()) {
-            irq_updated = true;
+            mb_tick_pending_irq = true;
         }
+        return true;
     }
-
-    if (irq_updated) {
-        return mb_core_update_irq();
+    // The IRQ line, recomputed from the current IFR/IER and updated in the same step (so a bus
+    // access can't clear a flag in between). The mb_diag.last_ifr/last_ier snapshot is left to
+    // the next bus access's mb_core_update_irq(), to keep this step short.
+    if (__builtin_expect(mb_tick_pending_irq, 0)) {
+        mb_tick_pending_irq = false;
+        bool assert_irq = mb_core_get_irq();
+        if (assert_irq != mb_diag.irq_line_asserted) {
+            if (assert_irq) {
+                mb_diag.irq_assert_count++;
+            } else {
+                mb_diag.irq_deassert_count++;
+            }
+            mb_diag.irq_line_asserted = assert_irq;
+            *irq_level = assert_irq;
+        }
+        return true;
     }
     return false;
+}
+
+// Whole phi0 tick: the fast part, then every pending step.
+// Returns true if IRQ line state changed (caller should update physical IRQ pin)
+static __always_inline bool mb_core_tick_phi0(void) {
+    int irq_level = -1;
+    mb_core_tick_phi0_fast();
+    while (mb_core_tick_step(&irq_level)) {
+    }
+    return irq_level >= 0;
 }
 
 // Queue operations (internal inline helpers)
