@@ -7,6 +7,7 @@
 #include "usb_dev_telemetry.h"
 #include "mb_core.h"
 #include "tusb.h"
+#include "pico/bootrom.h"
 #ifdef USB_DEV_SELFTEST
 #include "usb_dev_selftest.h"
 #endif
@@ -174,6 +175,20 @@ void usb_dev_telemetry_poll(uint32_t now_ms, bool streaming, uint32_t ringbuf_le
         tud_cdc_n_read_flush(0);
     }
     usb_dev_emit_telemetry(now_ms, streaming, ringbuf_level);
+}
+
+// BOOTSEL without the button, as pico_stdio_usb does for the BTSTACK build: a host that sets the
+// Diagnostics port to 1200 baud (e.g. `stty -F /dev/ttyACM0 1200`, or picotool's -f) reboots the
+// RP2350 into its USB mass-storage bootloader, ready for a new .uf2.
+#ifndef A2PICOMB_RESET_MAGIC_BAUD_RATE
+#define A2PICOMB_RESET_MAGIC_BAUD_RATE 1200
+#endif
+
+void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *p_line_coding) {
+    (void)itf;
+    if (p_line_coding->bit_rate == A2PICOMB_RESET_MAGIC_BAUD_RATE) {
+        rom_reset_usb_boot_extra(-1, 0, false);
+    }
 }
 
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
