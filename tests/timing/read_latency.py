@@ -103,10 +103,10 @@ class Board:
         cs = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
         cs.skipdata = True
         n = 0
-        syms = self.elf.get_section_by_name(".symtab")
-        funcs = {(s["st_value"] & ~1, s["st_size"]) for s in syms.iter_symbols()
-                 if s["st_info"]["type"] == "STT_FUNC" and s["st_size"]}
-        for start, size in sorted(funcs):              # each function's own bytes: never data
+        from elftools.elf.constants import SH_FLAGS
+        regions = [(sec["sh_addr"], sec["sh_size"]) for sec in self.elf.iter_sections()
+                   if (sec["sh_flags"] & SH_FLAGS.SHF_EXECINSTR) and sec["sh_size"]]
+        for start, size in sorted(regions):            # scan all executable sections
             try:
                 code = bytes(self.uc.mem_read(start, size))
             except UcError:
