@@ -59,21 +59,11 @@ static void __time_critical_func(handler)(bool asserted) {
   }
 }
 
-static void init_sync_sm(PIO pio, uint sm) {
-  uint offset = pio_add_program(pio, &sync_program);
-  pio_sm_config config = sync_program_get_default_config(offset);
-  pio_sm_init(pio, sm, offset, &config);
-  pio_sm_set_enabled(pio, sm, false);
-  pio_interrupt_clear(pio, 0);
-  pio_sm_put(pio, sm, PHI0_CYCLES_PER_TICK - 1);
-  pio_sm_set_enabled(pio, sm, true);
-}
-
 void __time_critical_func(board)(void) {
   mb_core_init();
-  init_sync_sm(A2_PIO, SM_SYNC);
 
   a2pico_resethandler(&handler);
+  a2pico_synchandler(NULL, PHI0_CYCLES_PER_TICK);
 
   while (true) {
     uint32_t pico = mb_getaddr();
