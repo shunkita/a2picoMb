@@ -3,3 +3,4 @@ tests/host/test_mb_core
 tests/hardware/*.bin
 tests/hardware/*.o
 __pycache__/
+test/
