@@ -198,11 +198,30 @@ class Board:
             self.uc.emu_start(begin | 1, STOP_PC, count=0)
         except UcError as e:
             pc = self.uc.reg_read(UC_ARM_REG_PC)
-            raise SystemExit("emulation error at $%08X: %s" % (pc, e))
+            detail = ""
+            try:
+                raw = bytes(self.uc.mem_read(pc, 4))
+                ins = next(self.cs.disasm(raw, pc), None)
+                asm = "%s %s" % (ins.mnemonic, ins.op_str) if ins else "?"
+                detail = " [%s: %s]" % (raw.hex(), asm)
+            except UcError:
+                pass
+            raise SystemExit("emulation error at $%08X%s: %s" % (pc, detail, e))
         self.limit = None
+
+    def init_vector_table(self):
+        """Copy the flash vector table to ram_vector_table and point SCB->VTOR at it,
+        matching Pico SDK runtime_init so irq_set_exclusive_handler() sees __unhandled_user_irq."""
+        if "ram_vector_table" in self.sym and "__vectors" in self.sym and "__vectors_end" in self.sym:
+            vec_start = self.sym["__vectors"][0]
+            vec_end = self.sym["__vectors_end"][0]
+            ram_vec = self.sym["ram_vector_table"][0]
+            self.uc.mem_write(ram_vec, bytes(self.uc.mem_read(vec_start, vec_end - vec_start)))
+            self.uc.mem_write(0xE000ED08, ram_vec.to_bytes(4, "little"))
 
     def boot_to_idle(self):
         uc = self.uc
+        self.init_vector_table()
         uc.reg_write(UC_ARM_REG_SP, SRAM + 0x82000)
         uc.reg_write(UC_ARM_REG_LR, STOP_PC | 1)
         self.run(self.sym["board"][0], 2_000_000)
