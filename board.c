@@ -32,14 +32,6 @@ static __always_inline uint32_t mb_getaddr(void) {
   return A2_PIO->rxf[SM_ADDR];
 }
 
-static __always_inline uint32_t mb_getdata(void) {
-  uint retry = 256;
-  while (A2_PIO->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + SM_WRITE)) && --retry) {
-    tight_loop_contents();
-  }
-  return A2_PIO->rxf[SM_WRITE];
-}
-
 static void __time_critical_func(handler)(bool asserted) {
   if (asserted) {
     a2pico_irq(false);
@@ -86,14 +78,14 @@ void __time_critical_func(board)(void) {
           if (read) {
             a2pico_putdata(ssi263_bus_read(offset));
           } else {
-            ssi263_bus_write(offset, (uint8_t)mb_getdata());
+            ssi263_bus_write(offset, (uint8_t)a2pico_getdata());
           }
           continue;
         }
         // Unmapped ($Cn10-$Cn3F, $Cn90-$CFFE)
         if (!read) {
           // Drain and discard write data to prevent PIO RX FIFO deadlock
-          mb_getdata();
+          a2pico_getdata();
         }
         continue;
       }
@@ -110,7 +102,7 @@ void __time_critical_func(board)(void) {
       }
       // IOSEL Write
       else {
-        uint32_t data = mb_getdata();
+        uint32_t data = a2pico_getdata();
         mb_core_bus_write(offset, data);
         if (mb_core_update_irq()) {
           a2pico_irq(mb_diag.irq_line_asserted);
@@ -123,7 +115,7 @@ void __time_critical_func(board)(void) {
     }
     // DEVSEL or IOSTRB Write
     else {
-      mb_getdata();
+      a2pico_getdata();
     }
   }
 }
