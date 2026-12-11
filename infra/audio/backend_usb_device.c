@@ -15,6 +15,8 @@
 
 #include <hardware/irq.h>
 #include <hardware/structs/m33.h>
+#include <hardware/structs/usb.h>
+#include <hardware/structs/usb_dpram.h>
 #include <hardware/sync.h>
 #include <pico/time.h>
 #include <string.h>
@@ -414,11 +416,34 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *request)
     return true;
 }
 
+/*
+ * Drop the isochronous IN packet still armed on EP 0x81 when streaming stops.
+ *
+ * With TUP_DCD_EDPT_ISO_ALLOC, TinyUSB's audio driver doesn't close the AS endpoint at
+ * alt setting 0 (usbd_edpt_close is skipped), so the packet it queued when streaming started
+ * stays armed in hardware (buffer control AVAIL set), and the host never collects it while the
+ * interface is at alt 0. The next alt 1 queues a packet again and the RP2040/RP2350 DCD
+ * panics: "ep 81 was already available" (rp2040_usb.c), which locks up Core 0. Linux's
+ * snd-usb-audio opens, closes and reopens the stream within ~60 ms while probing, so every
+ * control request after that timed out (issue #13).
+ */
+static void usb_dev_abort_iso_in(void) {
+    const uint32_t bit = USB_EP_ABORT_EP1_IN_BITS;
+    hw_set_bits(&usb_hw->abort, bit);
+    for (uint32_t n = 0; n < 100000u && !(usb_hw->abort_done & bit); n++) {
+        tight_loop_contents();
+    }
+    usb_dpram->ep_buf_ctrl[1].in = 0; /* both buffers: not AVAIL, not FULL */
+    hw_clear_bits(&usb_hw->abort_done, bit);
+    hw_clear_bits(&usb_hw->abort, bit);
+}
+
 bool tud_audio_set_itf_close_EP_cb(uint8_t rhport,
                                   tusb_control_request_t const *request) {
     (void)rhport;
     uint8_t const interface_number = TU_U16_LOW(request->wIndex);
     if (interface_number == 1) {
+        usb_dev_abort_iso_in();
         usb_dev_streaming = false;
         usb_dev_reset_requested = true;
     }
