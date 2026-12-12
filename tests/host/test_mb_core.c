@@ -170,6 +170,24 @@ static void test_t2_one_shot(void) {
     CHECK((rd(RIGHT, IFR) & 0x20) == 0, "T2 one-shot: no second IFR5 on roll-over");
 }
 
+static void test_full_range_timers(void) {
+    /* A timer started from $FFFF counts the whole range: a 6522 times out after N + 2 = 65537 cycles,
+     * not on the next one. */
+    fresh();
+    wr(LEFT, T2CL, 0xFF); wr(LEFT, T2CH, 0xFF);
+    ticks(15);
+    CHECK(rd(LEFT, T2CH) == 0xFF && (rd(LEFT, IFR) & 0x20) == 0,
+          "T2 from $FFFF: still $FFxx and no IFR5 after 15 ticks (got %02X, IFR %02X)", rd(LEFT, T2CH), rd(LEFT, IFR));
+    int t = 15 + ticks_until_ifr(LEFT, 0x20, 70000);
+    CHECK(t > 65000, "T2 from $FFFF times out after the full range (IFR5 after %d ticks)", t);
+    KNOWN(t == 65537, "T2 from $FFFF times out after %d ticks; N + 2 = 65537", t);
+    fresh();
+    wr(LEFT, T1CL, 0xFF); wr(LEFT, T1CH, 0xFF);
+    t = ticks_until_ifr(LEFT, 0x40, 70000);
+    CHECK(t > 65000, "T1 one-shot from $FFFF times out after the full range (IFR6 after %d ticks)", t);
+    KNOWN(t == 65537, "T1 one-shot from $FFFF times out after %d ticks; N + 2 = 65537", t);
+}
+
 /* ---- the AY protocol ---- */
 static const uint8_t mask[14] = { 0xFF, 0x0F, 0xFF, 0x0F, 0xFF, 0x0F, 0x1F, 0xFF, 0x1F, 0x1F, 0x1F, 0xFF, 0xFF, 0x0F };
 
@@ -224,6 +242,7 @@ int main(void) {
     test_t1_one_shot();
     test_t1_free_run();
     test_t2_one_shot();
+    test_full_range_timers();
     test_ay_write_read_all();
     test_ay_chips_independent();
     test_ay_reset_and_inactive();

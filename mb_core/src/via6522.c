@@ -86,7 +86,10 @@ void MB_TIME_CRITICAL(via6522_write)(via6522_t *via, uint8_t reg, uint8_t data) 
         // Pre-initializing t1_counter to (latch + 1) ensures that after 15 Phi0 ticks,
         // exactly 14 decrements have taken effect, yielding N - 14 ($F1 for N=$FF).
         via->t1_latch = (via->t1_latch & 0x00FF) | ((uint16_t)data << 8);
-        via->t1_counter = via->t1_latch + 1;
+        // latch + 1 doesn't fit the 16-bit counter for a latch of $FFFF: it would wrap to 0, and the timer
+        // would time out on the next tick instead of after the full range. Start that one at $FFFF: it
+        // then times out one cycle early (65536 ticks, against the 6522's 65537).
+        via->t1_counter = (via->t1_latch == 0xFFFF) ? 0xFFFF : (uint16_t)(via->t1_latch + 1);
         via->timer_running |= TIMER_T1_RUNNING;
         via->t1_underflowed = false;
         via->ifr &= ~0x40;
@@ -115,7 +118,10 @@ void MB_TIME_CRITICAL(via6522_write)(via6522_t *via, uint8_t reg, uint8_t data) 
         // Pre-initializing t2_counter to (latch + 1) ensures that after 15 Phi0 ticks,
         // exactly 14 decrements have taken effect, yielding N - 14 ($F1 for N=$FF).
         via->t2_latch = (via->t2_latch & 0x00FF) | ((uint16_t)data << 8);
-        via->t2_counter = via->t2_latch + 1;
+        // latch + 1 doesn't fit the 16-bit counter for a latch of $FFFF: it would wrap to 0, and the timer
+        // would time out on the next tick instead of after the full range. Start that one at $FFFF: it
+        // then times out one cycle early (65536 ticks, against the 6522's 65537).
+        via->t2_counter = (via->t2_latch == 0xFFFF) ? 0xFFFF : (uint16_t)(via->t2_latch + 1);
         via->timer_running |= TIMER_T2_RUNNING;
         via->t2_armed = (via->acr & 0x20) ? 0 : 1;
         via->t2_underflowed = false;
