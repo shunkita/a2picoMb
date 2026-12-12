@@ -1,0 +1,4 @@
+# usb_reopen.py (stress_run.py and timer_load_run.py need only pyserial, through a2kit)
+numpy==2.5.5
+pyserial==3.5
+sounddevice==0.5.6

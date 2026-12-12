@@ -1,7 +1,7 @@
 # Tests
 
-Three kinds, from quickest to the real thing. The first two run anywhere and in CI
-(`.github/workflows/ci.yml`); the third needs an Apple II.
+Four kinds, from quickest to the real thing. The first two run anywhere and in CI
+(`.github/workflows/ci.yml`); the last two need the card in an Apple II.
 
 ## 1. Host unit tests: `tests/host`
 
@@ -82,3 +82,36 @@ the receiver drops to the Monitor.
   | free-run, latch `$0002` (every 3 cycles) | 215,421 (1 in 3) |
 
 - `read_latency.py` on the same build: a timer event adds 24 to 176 cycles to a read's worst case.
+
+## 4. USB-DEV stream open/close: `tests/hardware/usb_reopen.py`
+
+```
+pip install -r tests/hardware/requirements.txt
+python3 tests/hardware/usb_reopen.py [--cycles 1000]
+python3 PATH/tests/hardware/usb_reopen.py --port /dev/ttyS0     (from an a2kit checkout)
+```
+
+For the USB-DEV build, with the card's USB connected to a computer. Each cycle opens a capture
+stream on the card, records half a second, and closes it: opening selects the streaming
+interface (`SET_INTERFACE` alt 1) and closing deselects it (alt 0). That is the sequence that
+crashed Core 0 in #13, where a second alt 1 found the isochronous IN packet still armed from the
+first. Linux's `snd-usb-audio` does it a few times while it probes the card, so on Linux the card
+died as soon as it was plugged in; a host that opens the stream only once never sees it.
+
+Each cycle must open and deliver samples. With `--port`, the Apple II also plays `mbtone.s`
+through an a2kit receiver (a steady 440.9 Hz tone on the left AY, 659.1 Hz on the right), and each
+cycle must carry both tones on the right channels. Without `--port` the card only needs to be in a
+powered slot. The test stops at the first failure; a card that has crashed no longer answers USB
+control requests.
+
+It uses PortAudio through `sounddevice`. On Linux, nothing else may hold the card's capture
+device while it runs (PipeWire and PulseAudio let go of it when idle, but a loopback or a
+recording keeps it open).
+
+On a II+ (A2Pico2Lite W, Linux 7.0, firmware 2026-12-11): 1,000 cycles with `--port` in about
+10 minutes, every one with both tones right, and no USB errors in the kernel log.
+On firmware from before #14 (the same source at 7e51404) it fails before the first cycle, because
+the kernel's probe has already crashed Core 0 by then (`usb_set_interface failed (-110)` in the
+kernel log) and PortAudio can't open the card; the Apple II side still works. Put back on
+2026-12-11 (BOOTSEL and an Apple II power cycle), the same run passes again.
+
