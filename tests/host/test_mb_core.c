@@ -233,6 +233,188 @@ static void test_ay_writes_queued(void) {
     CHECK(ay_read(LEFT, 0) == (99999 & 0xFF), "registers still track writes when the queue is full");
 }
 
+#ifdef A2PICO_PHASOR
+/* Mirror board_loop_phasor() /IOSEL decoding for unit testing mb_core helpers */
+static uint8_t phasor_iosel_read(uint8_t offset, bool *driven) {
+    uint8_t cs = ((offset & 0x80u) >> 6) | ((offset & 0x10u) >> 4);
+    uint8_t reg = offset & 0x0Fu;
+    if (cs != 0) {
+        uint8_t val = 0;
+        if (cs & 1u) {
+            val |= mb_core_bus_read_via(0, reg);
+            mb_core_bus_read_post_via(0, reg);
+        }
+        if (cs & 2u) {
+            val |= mb_core_bus_read_via(1, reg);
+            mb_core_bus_read_post_via(1, reg);
+        }
+        *driven = true;
+        return val;
+    }
+    if (!(offset & 0x90u) && (offset & 0x40u)) {
+        *driven = true;
+        return ssi263_bus_read(offset);
+    }
+    *driven = false;
+    return 0xFF;
+}
+
+static void phasor_iosel_write(uint8_t offset, uint8_t data) {
+    uint8_t cs = ((offset & 0x80u) >> 6) | ((offset & 0x10u) >> 4);
+    uint8_t reg = offset & 0x0Fu;
+    if (cs & 1u) mb_core_bus_write_via(0, reg, data);
+    if (cs & 2u) mb_core_bus_write_via(1, reg, data);
+    if (offset & 0x40u) ssi263_bus_write(offset, data);
+}
+
+static void test_phasor_devsel_and_preservation(void) {
+    fresh();
+    CHECK(mb_phasor_mode == PHASOR_MODE_MOCKINGBOARD, "power-on defaults to PH_Mockingboard");
+
+    /* Set VIA, AY, and SSI-263A state in Mockingboard mode */
+    ay_write(LEFT, 0, 0x42);
+    wr(LEFT, DDRA, 0x5A);
+    wr(RIGHT, DDRB, 0x3C);
+    ssi263_bus_write(0x41, 0x77);
+    ssi263_process_events(&mb_ssi263, 0);
+
+    /* /DEVSEL $C0nD -> PH_Phasor (registers preserved) */
+    mb_core_phasor_devsel(0x0D);
+    CHECK(mb_phasor_mode == PHASOR_MODE_PHASOR, "DEVSEL $C0nD enters PH_Phasor");
+    CHECK(mb_core_bus_read_via(0, DDRA) == 0x5A, "VIA #0 DDRA preserved on mode switch");
+    CHECK(mb_core_bus_read_via(1, DDRB) == 0x3C, "VIA #1 DDRB preserved on mode switch");
+    CHECK(mb_ssi263.regs[SSI263_REG_INFLECT] == 0x77, "SSI-263A reg preserved on mode switch");
+
+    /* /DEVSEL $C0nF -> PH_EchoPlus; $C0n5 without A3 stays PH_EchoPlus */
+    mb_core_phasor_devsel(0x0F);
+    CHECK(mb_phasor_mode == PHASOR_MODE_ECHOPLUS, "DEVSEL $C0nF enters PH_EchoPlus");
+    mb_core_phasor_devsel(0x05);
+    CHECK(mb_phasor_mode == PHASOR_MODE_ECHOPLUS, "DEVSEL $C0n5 without A3 preserves bits in PH_EchoPlus");
+
+    /* /DEVSEL $C0n8 -> PH_Mockingboard, AY1 state still intact */
+    mb_core_phasor_devsel(0x08);
+    CHECK(mb_phasor_mode == PHASOR_MODE_MOCKINGBOARD, "DEVSEL $C0n8 returns to PH_Mockingboard");
+    CHECK(ay_read(LEFT, 0) == 0x42, "AY1 register preserved across mode transitions");
+
+    /* /RES returns to PH_Mockingboard */
+    mb_core_phasor_devsel(0x0D);
+    mb_core_reset();
+    CHECK(mb_phasor_mode == PHASOR_MODE_MOCKINGBOARD, "reset returns to PH_Mockingboard");
+}
+
+static void test_phasor_iosel_decoding(void) {
+    fresh();
+    mb_core_phasor_devsel(0x0D);
+
+    /* $Cn00-$Cn0F: floating bus */
+    bool driven = true;
+    phasor_iosel_write(0x00 | DDRA, 0xA5);
+    (void)phasor_iosel_read(0x00 | DDRA, &driven);
+    CHECK(!driven, "$Cn00-$Cn0F is floating bus in PH_Phasor");
+    CHECK(mb_core_bus_read_via(0, DDRA) == 0x00, "$Cn00-$Cn0F write does not reach VIA #0");
+
+    /* $Cn10-$Cn1F: VIA #0 */
+    phasor_iosel_write(0x10 | DDRA, 0x12);
+    CHECK(phasor_iosel_read(0x10 | DDRA, &driven) == 0x12 && driven, "$Cn10-$Cn1F accesses VIA #0");
+
+    /* $Cn80-$Cn8F: VIA #1 */
+    phasor_iosel_write(0x80 | DDRA, 0x24);
+    CHECK(phasor_iosel_read(0x80 | DDRA, &driven) == 0x24 && driven, "$Cn80-$Cn8F accesses VIA #1");
+
+    /* $Cn90-$Cn9F: simultaneous write to both, bitwise OR on read */
+    CHECK(phasor_iosel_read(0x90 | DDRA, &driven) == (0x12 | 0x24) && driven,
+          "$Cn90-$Cn9F read returns bitwise OR of VIA #0 and VIA #1");
+    phasor_iosel_write(0x90 | DDRB, 0x55);
+    CHECK(mb_core_bus_read_via(0, DDRB) == 0x55 && mb_core_bus_read_via(1, DDRB) == 0x55,
+          "$Cn90-$Cn9F write updates both VIA #0 and VIA #1");
+}
+
+static void phasor_ay_op(int via_idx, uint8_t cs_bits, uint8_t func, uint8_t ora_val) {
+    mb_core_bus_write_via(via_idx, ORA, ora_val);
+    mb_core_bus_write_via(via_idx, ORB, cs_bits | func);
+    mb_core_bus_write_via(via_idx, ORB, cs_bits | 4);
+}
+
+static void test_phasor_ay_selection_and_reset(void) {
+    fresh();
+    mb_core_phasor_devsel(0x0D);
+    mb_core_bus_write_via(0, DDRB, 0xFF);
+    mb_core_bus_write_via(0, DDRA, 0xFF);
+
+    const uint8_t CS1_ONLY = 0x08; /* /CS1=0 (b4=0), /CS2=1 (b3=1) */
+    const uint8_t CS2_ONLY = 0x10; /* /CS1=1 (b4=1), /CS2=0 (b3=0) */
+
+    /* Write 0x11 to AY1 R0 */
+    phasor_ay_op(0, CS1_ONLY, 7, 0x00);
+    phasor_ay_op(0, CS1_ONLY, 6, 0x11);
+
+    /* AY2 latch selects both AY2 and AY1; CS2-only write updates only AY2 */
+    phasor_ay_op(0, CS2_ONLY, 7, 0x00);
+    phasor_ay_op(0, CS2_ONLY, 6, 0x22);
+
+    /* Simultaneous read (AY1 & AY2 both selected after AY2 latch) returns OR */
+    mb_core_bus_write_via(0, DDRA, 0x00);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 5);
+    uint8_t or_val = mb_core_bus_read_via(0, ORA);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 4);
+    CHECK(or_val == (0x11 | 0x22), "simultaneous read returns bitwise OR of AY1 and AY2");
+
+    /* AY1 latch deselects AY2 */
+    mb_core_bus_write_via(0, DDRA, 0xFF);
+    phasor_ay_op(0, CS1_ONLY, 7, 0x00);
+    mb_core_bus_write_via(0, DDRA, 0x00);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 5);
+    uint8_t ay1_only = mb_core_bus_read_via(0, ORA);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 4);
+    CHECK(ay1_only == 0x11, "AY1 latch deselects AY2");
+
+    /* ORB.b2 == 0 resets both PSGs on that VIA */
+    mb_core_bus_write_via(0, ORB, 0x00);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 4);
+    mb_core_bus_write_via(0, DDRA, 0xFF);
+    phasor_ay_op(0, CS1_ONLY, 7, 0x00);
+    mb_core_bus_write_via(0, DDRA, 0x00);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 5);
+    uint8_t r_ay1 = mb_core_bus_read_via(0, ORA);
+    mb_core_bus_write_via(0, ORB, CS1_ONLY | 4);
+    mb_core_bus_write_via(0, DDRA, 0xFF);
+    phasor_ay_op(0, CS2_ONLY, 7, 0x00);
+    mb_core_bus_write_via(0, DDRA, 0x00);
+    mb_core_bus_write_via(0, ORB, CS2_ONLY | 5);
+    uint8_t r_ay2 = mb_core_bus_read_via(0, ORA);
+    mb_core_bus_write_via(0, ORB, CS2_ONLY | 4);
+    CHECK(r_ay1 == 0x00 && r_ay2 == 0x00, "ORB.b2 == 0 resets both AY1 and AY2");
+}
+
+static void test_phasor_ssi263_irq_and_readback(void) {
+    fresh();
+    /* Keep VIA #1 CA1 interrupt masked in IER */
+    mb_core_bus_write_via(1, IER, 0x7F);
+
+    /* Kick SSI-263A phoneme with DR1:DR0 = 1 and advance past completion */
+    ssi263_bus_write(0x40, 0x41); /* DUR=1, PA1 */
+    ssi263_bus_write(0x43, 0x0F); /* CTL=0 (power up), amp=15 */
+    ssi263_process_events(&mb_ssi263, 0);
+    ssi263_tick(&mb_ssi263, 5000000ULL);
+    mb_core_ssi263_sync_ca1();
+
+    CHECK(!mb_core_get_irq(), "PH_Mockingboard does not assert IRQ when VIA #1 CA1 is masked");
+    CHECK(ssi263_bus_read(0x40) == 0x80, "SSI-263A D7 ready bit set");
+
+    /* Switch to PH_Phasor: direct /IRQ routing asserts IRQ immediately */
+    mb_core_phasor_devsel(0x0D);
+    CHECK(mb_core_get_irq(), "PH_Phasor asserts direct 6502 /IRQ from SSI-263A A/!R");
+
+    bool driven = false;
+    CHECK(phasor_iosel_read(0x40, &driven) == 0x80 && driven,
+          "PH_Phasor $Cn40 read returns SSI-263A D7");
+
+    /* Switch back to PH_Mockingboard: direct /IRQ is masked again */
+    mb_core_phasor_devsel(0x08);
+    CHECK(!mb_core_get_irq(), "PH_Mockingboard masks direct SSI-263A /IRQ");
+}
+#endif
+
 int main(void) {
     test_reset_state();
     test_ports_and_ddr();
@@ -247,6 +429,12 @@ int main(void) {
     test_ay_chips_independent();
     test_ay_reset_and_inactive();
     test_ay_writes_queued();
+#ifdef A2PICO_PHASOR
+    test_phasor_devsel_and_preservation();
+    test_phasor_iosel_decoding();
+    test_phasor_ay_selection_and_reset();
+    test_phasor_ssi263_irq_and_readback();
+#endif
     printf("mb_core host tests: %d checks, %d failed, %d known difference(s) from the 6522 datasheet\n",
            checks, failures, known);
     return failures ? 1 : 0;

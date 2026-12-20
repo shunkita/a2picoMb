@@ -9,10 +9,16 @@
 #ifndef AYUMI_H
 #define AYUMI_H
 
+#ifndef MB_TIME_CRITICAL
+#if defined(__arm__) || defined(__thumb__)
+#define MB_TIME_CRITICAL(name) __attribute__((section(".time_critical." #name))) name
+#else
+#define MB_TIME_CRITICAL(name) name
+#endif
+#endif
+
 enum {
   TONE_CHANNELS = 3,
-  DECIMATE_FACTOR = 8,
-  FIR_SIZE = 192,
   DC_FILTER_SIZE = 1024
 };
 
@@ -25,12 +31,6 @@ struct tone_channel {
   int e_on;
   int volume;
   float pan_left;
-  float pan_right;
-};
-
-struct interpolator {
-  float c[4];
-  float y[4];
 };
 
 struct dc_filter {
@@ -51,14 +51,6 @@ struct ayumi {
   const float* dac_table;
   float step;
   float x;
-  struct interpolator interpolator_left;
-  struct interpolator interpolator_right;
-  float fir_left[FIR_SIZE * 2];
-  float fir_right[FIR_SIZE * 2];
-  int fir_index;
-  struct dc_filter dc_left;
-  struct dc_filter dc_right;
-  int dc_index;
   float left;
   float right;
 };

@@ -20,15 +20,28 @@ pico_sdk_init()
 
 add_subdirectory(mb_core)
 
+# Enable aggressive FPU optimization specifically for Core 0 AY synthesis
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/mb_core/src/ayumi.c
+        PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
+
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif ()
 
-set(VERSION "2026-12-11" CACHE STRING "Firmware release date/version")
+set(VERSION "2026-12-21" CACHE STRING "Firmware release date/version")
 
 # Audio sink backend selection: BTSTACK (default), USB_DEVICE, or ALL
 set(A2PICOMB_AUDIO_BACKEND "BTSTACK" CACHE STRING "Audio sink backend (BTSTACK, USB_DEVICE, ALL)")
 set_property(CACHE A2PICOMB_AUDIO_BACKEND PROPERTY STRINGS BTSTACK USB_DEVICE ALL)
+
+# Optional Applied Engineering Phasor mode support (OFF keeps default Mockingboard-C behavior)
+option(A2PICO_PHASOR "Enable Applied Engineering Phasor mode support" OFF)
+if (A2PICO_PHASOR)
+    target_compile_definitions(a2pico_mb_core INTERFACE A2PICO_PHASOR=1)
+    set(PHASOR_SUFFIX "-Phasor")
+else ()
+    set(PHASOR_SUFFIX "")
+endif ()
 
 # Build standalone Core 0 Stage 0-2 self-test target alongside USB_DEVICE
 option(USB_DEV_SELFTEST "Build standalone USB Audio Device self-test firmware (a2picoMb-USB-DEV-TEST_<VERSION>.uf2)" ON)
@@ -118,25 +131,25 @@ function(a2picomb_configure_target tgt backend enable_mock)
     endif ()
 endfunction()
 
-# Bluetooth A2DP Source firmware (a2picoMb-BT_<VERSION>.uf2)
+# Bluetooth A2DP Source firmware (a2picoMb-BT[-Phasor]_<VERSION>.uf2)
 if (A2PICOMB_AUDIO_BACKEND STREQUAL "BTSTACK" OR A2PICOMB_AUDIO_BACKEND STREQUAL "ALL")
-    set(BT_TARGET_NAME "${PROJECT_NAME}-BT_${VERSION}")
+    set(BT_TARGET_NAME "${PROJECT_NAME}-BT${PHASOR_SUFFIX}_${VERSION}")
     a2picomb_configure_target(${BT_TARGET_NAME} "BTSTACK" OFF)
 
-    # Standalone mock-speech unit test firmware (a2picoMb-BT_<VERSION>_test.uf2)
+    # Standalone mock-speech unit test firmware (a2picoMb-BT[-Phasor]_<VERSION>_test.uf2)
     if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/ssi263_mock.c")
         a2picomb_configure_target("${BT_TARGET_NAME}_test" "BTSTACK" ON)
     endif ()
 endif ()
 
-# USB Audio Device firmware (a2picoMb-USB-DEV_<VERSION>.uf2)
+# USB Audio Device firmware (a2picoMb-USB-DEV[-Phasor]_<VERSION>.uf2)
 if (A2PICOMB_AUDIO_BACKEND STREQUAL "USB_DEVICE" OR A2PICOMB_AUDIO_BACKEND STREQUAL "ALL")
-    set(USB_DEV_TARGET_NAME "${PROJECT_NAME}-USB-DEV_${VERSION}")
+    set(USB_DEV_TARGET_NAME "${PROJECT_NAME}-USB-DEV${PHASOR_SUFFIX}_${VERSION}")
     a2picomb_configure_target(${USB_DEV_TARGET_NAME} "USB_DEVICE" OFF)
 
-    # Standalone Core 0 Stage 0-2 self-test firmware (a2picoMb-USB-DEV-TEST_<VERSION>.uf2)
+    # Standalone Core 0 Stage 0-2 self-test firmware (a2picoMb-USB-DEV-TEST[-Phasor]_<VERSION>.uf2)
     if (USB_DEV_SELFTEST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/usb_dev_selftest.c")
-        set(USB_DEV_TEST_TARGET_NAME "${PROJECT_NAME}-USB-DEV-TEST_${VERSION}")
+        set(USB_DEV_TEST_TARGET_NAME "${PROJECT_NAME}-USB-DEV-TEST${PHASOR_SUFFIX}_${VERSION}")
         a2picomb_configure_target(${USB_DEV_TEST_TARGET_NAME} "USB_DEVICE" OFF)
         target_include_directories(${USB_DEV_TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/test

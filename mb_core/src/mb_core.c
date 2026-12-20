@@ -47,13 +47,30 @@ bool MB_TIME_CRITICAL(mb_core_ssi263_sync_ca1)(void) {
         ifr_set |= via6522_ca1_edge(&mb_vias[1], level);
     }
     mb_ssi263_ca1_seen = word;
+#ifdef A2PICO_PHASOR
+    if (missed > 0 && mb_phasor_mode == PHASOR_MODE_PHASOR) {
+        ifr_set = true;
+    }
+#endif
     return ifr_set;
 }
 
 static uint32_t audio_event_count[MB_NUM_QUEUES] = {0};
 
+#ifdef A2PICO_PHASOR
+volatile uint8_t  mb_phasor_mode  = PHASOR_MODE_MOCKINGBOARD;
+volatile uint32_t mb_phasor_state = 0;
+static uint32_t phasor_gen = 0;
+#endif
+
 // AY register address latch state for each VIA (R0-R15)
+#ifdef A2PICO_PHASOR
+static uint8_t ay_selected_reg[MB_NUM_VIAS][2];
+static bool    ay_chip_selected[MB_NUM_VIAS][2];
+static bool    ay_latched_valid[MB_NUM_VIAS][2];
+#else
 static uint8_t ay_selected_reg[MB_NUM_VIAS];
+#endif
 
 // AY-3-8913 register bit masks (R0-R15), kept in SRAM on ARM to avoid XIP stalls on Core 1
 #if defined(__arm__) || defined(__thumb__)
@@ -79,6 +96,88 @@ static const uint8_t ay_reg_mask[16] = {
     0x00  // R15: I/O Port B (not connected on AY-3-8913)
 };
 
+// AY register shadow state for each VIA
+#ifdef A2PICO_PHASOR
+static uint8_t ay_regs[MB_NUM_VIAS][2][16];
+
+static __always_inline void handle_ay_orb_write(via6522_t *target_via, uint8_t data) {
+    int via_idx = (int)(target_via - mb_vias);
+
+    // ORB.b2 == 0: direct /RESET to both AY-3-8913 chips on this VIA
+    if ((data & 0x04u) == 0u) {
+        for (int ay = 0; ay < 2; ay++) {
+            ay_selected_reg[via_idx][ay] = 0;
+            ay_latched_valid[via_idx][ay] = (mb_phasor_mode == PHASOR_MODE_MOCKINGBOARD && ay == 0);
+            ay_chip_selected[via_idx][ay] = (mb_phasor_mode != PHASOR_MODE_PHASOR && ay == 0);
+            for (int r = 0; r < 16; r++) {
+                ay_regs[via_idx][ay][r] = 0;
+            }
+            audio_queue_push_reset(&mb_audio_queues[via_idx * 2 + ay]);
+        }
+        target_via->in_a = 0xFF;
+        return;
+    }
+
+    // Active-low chip selects in ORB[4:3]: b4 = /CS1 (kAY1=2), b3 = /CS2 (kAY2=1)
+    uint8_t mode = mb_phasor_mode;
+    uint8_t ay_cs = (mode == PHASOR_MODE_PHASOR || mode == PHASOR_MODE_ECHOPLUS)
+                        ? (uint8_t)((~(data >> 3)) & 0x03u)
+                        : 0x02u;
+    uint8_t ctrl = data & 0x07u;
+
+    if (ctrl == 0x07u) { // LATCH
+        if (target_via->ora <= 0x0Fu) {
+            uint8_t reg = target_via->ora & 0x0Fu;
+            if (ay_cs & 0x02u) { // AY1
+                ay_selected_reg[via_idx][0] = reg;
+                ay_chip_selected[via_idx][0] = true;
+                ay_latched_valid[via_idx][0] = true;
+                if (mode == PHASOR_MODE_PHASOR) {
+                    ay_chip_selected[via_idx][1] = false;
+                }
+            }
+            if (ay_cs & 0x01u) { // AY2 (evaluated after AY1 so AY2 latch selects both)
+                ay_selected_reg[via_idx][1] = reg;
+                ay_chip_selected[via_idx][1] = true;
+                ay_latched_valid[via_idx][1] = true;
+                if (mode == PHASOR_MODE_PHASOR) {
+                    ay_chip_selected[via_idx][0] = true;
+                    ay_selected_reg[via_idx][0] = reg;
+                    ay_latched_valid[via_idx][0] = true;
+                }
+            }
+        }
+    } else if (ctrl == 0x06u) { // WRITE
+        uint8_t mask = ay_cs;
+        if (mode == PHASOR_MODE_PHASOR && (ay_cs & 0x02u) && ay_chip_selected[via_idx][1]) {
+            mask |= 0x01u;
+        }
+        for (int ay = 0; ay < 2; ay++) {
+            if ((mask & (2u >> ay)) && ay_chip_selected[via_idx][ay] && ay_latched_valid[via_idx][ay]) {
+                uint8_t reg = ay_selected_reg[via_idx][ay];
+                ay_regs[via_idx][ay][reg] = target_via->ora & ay_reg_mask[reg];
+                audio_queue_push(&mb_audio_queues[via_idx * 2 + ay], reg, target_via->ora);
+            }
+        }
+    } else if (ctrl == 0x05u) { // READ
+        uint8_t mask = ay_cs;
+        if (mode == PHASOR_MODE_PHASOR && (ay_cs & 0x02u) && ay_chip_selected[via_idx][1]) {
+            mask |= 0x01u;
+        }
+        uint8_t val = 0;
+        bool driven = false;
+        for (int ay = 0; ay < 2; ay++) {
+            if ((mask & (2u >> ay)) && ay_chip_selected[via_idx][ay] && ay_latched_valid[via_idx][ay]) {
+                val |= ay_regs[via_idx][ay][ay_selected_reg[via_idx][ay]];
+                driven = true;
+            }
+        }
+        target_via->in_a = driven ? val : 0xFF;
+    } else if (ctrl == 0x04u) { // INACTIVE
+        target_via->in_a = 0xFF;
+    }
+}
+#else
 // AY register shadow state for each VIA (2 VIAs x 16 registers)
 static uint8_t ay_regs[MB_NUM_VIAS][16];
 
@@ -105,16 +204,33 @@ static __always_inline void handle_ay_orb_write(via6522_t *target_via, uint8_t d
         audio_queue_push_reset(&mb_audio_queues[via_idx]);
     }
 }
+#endif
 
 void mb_core_init(void) {
     mb_tick_pending_uf = 0;
     mb_tick_pending_irq = false;
+#ifdef A2PICO_PHASOR
+    mb_phasor_mode = PHASOR_MODE_MOCKINGBOARD;
+    phasor_gen = 0;
+    __atomic_store_n(&mb_phasor_state, 0u, __ATOMIC_RELEASE);
+#endif
     for (int i = 0; i < MB_NUM_VIAS; i++) {
         via6522_init(&mb_vias[i]);
+#ifdef A2PICO_PHASOR
+        for (int ay = 0; ay < 2; ay++) {
+            ay_selected_reg[i][ay] = 0;
+            ay_chip_selected[i][ay] = (ay == 0);
+            ay_latched_valid[i][ay] = (ay == 0);
+            for (int r = 0; r < 16; r++) {
+                ay_regs[i][ay][r] = 0;
+            }
+        }
+#else
         ay_selected_reg[i] = 0;
         for (int r = 0; r < 16; r++) {
             ay_regs[i][r] = 0;
         }
+#endif
     }
     for (int i = 0; i < MB_NUM_QUEUES; i++) {
         audio_queue_init(&mb_audio_queues[i]);
@@ -127,17 +243,78 @@ void MB_TIME_CRITICAL(mb_core_reset)(void) {
     mb_tick_pending_uf = 0;
     mb_tick_pending_irq = false;
     mb_diag.irq_line_asserted = false;
+#ifdef A2PICO_PHASOR
+    mb_phasor_mode = PHASOR_MODE_MOCKINGBOARD;
+    phasor_gen++;
+    __atomic_store_n(&mb_phasor_state, (phasor_gen << 3) | PHASOR_MODE_MOCKINGBOARD, __ATOMIC_RELEASE);
+    MB_SEV();
+#endif
     for (int i = 0; i < MB_NUM_VIAS; i++) {
         via6522_reset(&mb_vias[i]);
+#ifdef A2PICO_PHASOR
+        for (int ay = 0; ay < 2; ay++) {
+            ay_selected_reg[i][ay] = 0;
+            ay_chip_selected[i][ay] = (ay == 0);
+            ay_latched_valid[i][ay] = (ay == 0);
+            for (int r = 0; r < 16; r++) {
+                ay_regs[i][ay][r] = 0;
+            }
+            audio_queue_push_reset(&mb_audio_queues[i * 2 + ay]);
+        }
+#else
         ay_selected_reg[i] = 0;
         for (int r = 0; r < 16; r++) {
             ay_regs[i][r] = 0;
         }
         audio_queue_push_reset(&mb_audio_queues[i]);
+#endif
     }
     ssi263_reset(&mb_ssi263);
 }
 
+#ifdef A2PICO_PHASOR
+void MB_TIME_CRITICAL(mb_core_phasor_devsel)(uint8_t offset) {
+    uint8_t bits = mb_phasor_mode;
+    if (offset & 0x08u) {
+        bits = 0u;
+    }
+    bits |= (offset & 0x07u);
+
+    if (bits != mb_phasor_mode) {
+        mb_phasor_mode = bits;
+        if (bits == PHASOR_MODE_MOCKINGBOARD) {
+            ay_chip_selected[0][0] = true;
+            ay_chip_selected[1][0] = true;
+        }
+        phasor_gen++;
+        __atomic_store_n(&mb_phasor_state, (phasor_gen << 3) | (bits & 0x07u), __ATOMIC_RELEASE);
+        MB_SEV();
+    }
+}
+
+void MB_TIME_CRITICAL(mb_core_bus_write_via)(int via_idx, uint8_t reg, uint8_t data) {
+    via6522_t *target_via = &mb_vias[via_idx];
+    reg &= 0x0F;
+
+    if (reg == REG_T1CH && (target_via->ifr & 0x40)) {
+        mb_diag.t1_clear_write_t1ch[via_idx]++;
+    } else if (reg == REG_T1LH && (target_via->ifr & 0x40)) {
+        mb_diag.t1_clear_write_t1lh[via_idx]++;
+    } else if (reg == REG_IFR && (data & 0x40) && (target_via->ifr & 0x40)) {
+        mb_diag.t1_clear_write_ifr[via_idx]++;
+    }
+
+    via6522_write(target_via, reg, data);
+
+    if (reg == REG_ORB) {
+        handle_ay_orb_write(target_via, data);
+    }
+}
+
+void MB_TIME_CRITICAL(mb_core_bus_write)(uint8_t offset, uint8_t data) {
+    mb_core_bus_write_via((offset >> 7) & 1, offset & 0x0F, data);
+}
+#else
 void MB_TIME_CRITICAL(mb_core_bus_write)(uint8_t offset, uint8_t data) {
     int via_idx = (offset >> 7) & 1;
     via6522_t *target_via = &mb_vias[via_idx];
@@ -157,6 +334,7 @@ void MB_TIME_CRITICAL(mb_core_bus_write)(uint8_t offset, uint8_t data) {
         handle_ay_orb_write(target_via, data);
     }
 }
+#endif
 
 void MB_TIME_CRITICAL(mb_core_handle_t1_underflow)(int via_idx, bool *irq_updated) {
     via6522_t *via = &mb_vias[via_idx];

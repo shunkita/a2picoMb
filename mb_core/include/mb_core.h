@@ -26,8 +26,20 @@ extern "C" {
 #endif
 
 #define MB_NUM_VIAS   2
+#ifdef A2PICO_PHASOR
+#define MB_NUM_CHIPS  4
+#define MB_NUM_QUEUES 4
+
+// Applied Engineering Phasor card modes (b2:b0)
+typedef enum {
+    PHASOR_MODE_MOCKINGBOARD = 0,
+    PHASOR_MODE_PHASOR       = 5,
+    PHASOR_MODE_ECHOPLUS     = 7
+} phasor_mode_t;
+#else
 #define MB_NUM_CHIPS  2
 #define MB_NUM_QUEUES 2
+#endif
 
 #define AUDIO_QUEUE_CAPACITY 256
 
@@ -73,6 +85,14 @@ extern audio_queue_t mb_audio_queues[MB_NUM_QUEUES];
 extern ssi263_t mb_ssi263;
 extern uint32_t mb_ssi263_ca1_seen; // Core 1 only: last ca1_word applied to VIA #1
 
+#ifdef A2PICO_PHASOR
+extern volatile uint8_t  mb_phasor_mode;  // Core 1 only: active Phasor mode
+extern volatile uint32_t mb_phasor_state; // Core 1 -> Core 0: (gen << 3) | (mode & 0x07)
+
+// Handle /DEVSEL ($C0n0-$C0nF) access to switch Phasor mode
+void mb_core_phasor_devsel(uint8_t offset);
+#endif
+
 // Core 1: apply pending SSI-263A CA1 transitions to VIA #1. Returns true if IFR changed.
 bool mb_core_ssi263_sync_ca1(void);
 
@@ -110,6 +130,21 @@ static __always_inline void mb_core_bus_read_post(uint8_t offset) {
 // Bus write (Apple II slot I/O write: $Cn00-$CnFF)
 void mb_core_bus_write(uint8_t offset, uint8_t data);
 
+#ifdef A2PICO_PHASOR
+// Explicit-VIA bus helpers used by Phasor and Echo+ decoding loops
+static __always_inline uint8_t mb_core_bus_read_via(int via_idx, uint8_t reg) {
+    return via6522_read(&mb_vias[via_idx], reg);
+}
+
+static __always_inline void mb_core_bus_read_post_via(int via_idx, uint8_t reg) {
+    if (reg == REG_T1CL) {
+        mb_diag.t1_clear_read_t1cl[via_idx]++;
+    }
+}
+
+void mb_core_bus_write_via(int via_idx, uint8_t reg, uint8_t data);
+#endif
+
 // SSI-263A bus access ($Cn40-$Cn7F, registers mirrored every 8 bytes).
 // Read returns the cached value; write is non-blocking.
 static __always_inline uint8_t ssi263_bus_read(uint8_t offset) {
@@ -122,7 +157,12 @@ static __always_inline void ssi263_bus_write(uint8_t offset, uint8_t data) {
 
 // Check if IRQ line should currently be asserted
 static __always_inline bool mb_core_get_irq(void) {
+#ifdef A2PICO_PHASOR
+    return via6522_get_irq(&mb_vias[0]) || via6522_get_irq(&mb_vias[1]) ||
+           (mb_phasor_mode == PHASOR_MODE_PHASOR && (mb_ssi263_ca1_seen & 1u) == 0u);
+#else
     return via6522_get_irq(&mb_vias[0]) || via6522_get_irq(&mb_vias[1]);
+#endif
 }
 
 // Update IRQ state and return true if IRQ line assertion changed
