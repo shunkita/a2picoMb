@@ -44,7 +44,7 @@ else ()
 endif ()
 
 # Build standalone Core 0 Stage 0-2 self-test target alongside USB_DEVICE
-option(USB_DEV_SELFTEST "Build standalone USB Audio Device self-test firmware (a2picoMb-USB-DEV-TEST_<VERSION>.uf2)" ON)
+option(USB_DEV_SELFTEST "Build standalone USB Audio Device self-test firmware (a2picoMb-USB-DEV-test_<VERSION>.uf2)" ON)
 
 if (NOT A2PICOMB_AUDIO_BACKEND MATCHES "^(BTSTACK|USB_DEVICE|ALL)$")
     message(FATAL_ERROR "Unsupported A2PICOMB_AUDIO_BACKEND='${A2PICOMB_AUDIO_BACKEND}'. Expected BTSTACK, USB_DEVICE, or ALL.")
@@ -136,9 +136,9 @@ if (A2PICOMB_AUDIO_BACKEND STREQUAL "BTSTACK" OR A2PICOMB_AUDIO_BACKEND STREQUAL
     set(BT_TARGET_NAME "${PROJECT_NAME}-BT${PHASOR_SUFFIX}_${VERSION}")
     a2picomb_configure_target(${BT_TARGET_NAME} "BTSTACK" OFF)
 
-    # Standalone mock-speech unit test firmware (a2picoMb-BT[-Phasor]_<VERSION>_test.uf2)
+    # Standalone mock-speech unit test firmware (a2picoMb-BT[-Phasor]-test_<VERSION>.uf2)
     if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/ssi263_mock.c")
-        a2picomb_configure_target("${BT_TARGET_NAME}_test" "BTSTACK" ON)
+        a2picomb_configure_target("${PROJECT_NAME}-BT${PHASOR_SUFFIX}-test_${VERSION}" "BTSTACK" ON)
     endif ()
 endif ()
 
@@ -147,9 +147,9 @@ if (A2PICOMB_AUDIO_BACKEND STREQUAL "USB_DEVICE" OR A2PICOMB_AUDIO_BACKEND STREQ
     set(USB_DEV_TARGET_NAME "${PROJECT_NAME}-USB-DEV${PHASOR_SUFFIX}_${VERSION}")
     a2picomb_configure_target(${USB_DEV_TARGET_NAME} "USB_DEVICE" OFF)
 
-    # Standalone Core 0 Stage 0-2 self-test firmware (a2picoMb-USB-DEV-TEST[-Phasor]_<VERSION>.uf2)
+    # Standalone Core 0 Stage 0-2 self-test firmware (a2picoMb-USB-DEV[-Phasor]-test_<VERSION>.uf2)
     if (USB_DEV_SELFTEST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/usb_dev_selftest.c")
-        set(USB_DEV_TEST_TARGET_NAME "${PROJECT_NAME}-USB-DEV-TEST${PHASOR_SUFFIX}_${VERSION}")
+        set(USB_DEV_TEST_TARGET_NAME "${PROJECT_NAME}-USB-DEV${PHASOR_SUFFIX}-test_${VERSION}")
         a2picomb_configure_target(${USB_DEV_TEST_TARGET_NAME} "USB_DEVICE" OFF)
         target_include_directories(${USB_DEV_TEST_TARGET_NAME} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/test
